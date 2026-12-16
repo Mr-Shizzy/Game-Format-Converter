@@ -23,6 +23,15 @@ It is portable: one folder, nothing installed. CHD conversions are done by `chdm
 
 </details>
 
+## What's new in 2.1.2
+
+- **Switch / Switch 2:** NUP files can now be made uncompressed.
+- **Add Files:** shows every file type the app opens.
+- **chdman:** only needed for conversions that use it.
+- **Update window:** shows what's new.
+
+Thanks to [Xarishark](https://github.com/Xarishark) for these.
+
 ## What's new in 2.1.1
 
 - **Nintendo 64:** switch a ROM between `.z64` (big-endian, what most emulators and recompilation projects want), `.v64` (byte-swapped) and `.n64` (little-endian). The program reads the byte order from the ROM's first bytes, not from its name, so a mislabeled file is handled correctly. Nothing is added or removed, only reordered, so converting back gives the original bytes.
