@@ -610,6 +610,37 @@ def parse_app_release(data, kind):
             "notes": body.strip(), "kind": kind}
 
 
+def release_notes_lines(body):
+    """Release notes (GitHub markdown) -> [(text, kind)] for the update dialog; kind is 'h1', 'h2', 'quote', 'item' or ''.
+    The download table and the checksums are left out (the dialog says which file it fetches), as are tables and markup."""
+    out, skip = [], False
+    for raw in (body or "").replace("\r\n", "\n").split("\n"):
+        line = raw.rstrip()
+        m = re.match(r"(#{1,6})\s+(.*)", line)
+        if m:
+            skip = bool(re.match(r"(downloads|checksums|sha-?256)\b", m.group(2), re.I))      # our notes head the hashes "SHA-256"
+            if not skip:
+                while out and not out[-1][0]:          # a heading has its own space above it
+                    out.pop()
+                out.append((m.group(2), "h1" if len(m.group(1)) <= 2 else "h2"))
+            continue
+        if skip or line.lstrip().startswith("|") or re.fullmatch(r"\s*-{3,}", line):
+            continue
+        kind = ""
+        if line.startswith(">"):
+            line, kind = line.lstrip("> "), "quote"
+        elif re.match(r"\s*[-*]\s+", line):
+            line, kind = re.sub(r"^(\s*)[-*]\s+", lambda q: q.group(1) + "•  ", line), "item"
+        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"(\*\*|__|`)", "", line)
+        line = re.sub(r"(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)", r"\1", line)
+        if line or (out and out[-1][0] and out[-1][1] not in ("h1", "h2")):
+            out.append((line, kind))
+    while out and not out[-1][0]:
+        out.pop()
+    return out
+
+
 def fetch_app_release():
     """Latest Game Format Converter release -> dict(tag, name, url, size, sha, page, notes, kind)."""
     with http_get(APP_RELEASE_API) as r:
@@ -11292,10 +11323,19 @@ class App:
             self.log(f"Using {p} (chdman {self.chd_version})", "info")
 
     # ------------------------------------------------------------------ queue mgmt
+    # every name the list takes (what add_paths accepts), so the dialog's first filter can't fall behind it; .md/.gen/.swc/.fig/.sgx are checked by content
+    ADD_EXTS = sorted(SRC_EXTS | {".chd", ".md", ".gen", ".swc", ".fig", ".sgx"})
+
+    @staticmethod
+    def dialog_patterns(exts):
+        """'*.iso *.nsp ...' for a file dialog. Tk's own dialog on Linux matches case-sensitively, so there the upper-case names are added too."""
+        return " ".join(f"*{e}" + ("" if os.name == "nt" else f" *{e.upper()}") for e in exts)
+
     def add_files_dialog(self):
         files = filedialog.askopenfilenames(
-            title="Select disc images or CHD files", initialdir=self.settings.get("last_dir") or None,
-            filetypes=[("Disc images / CHD", "*.cue *.gdi *.iso *.toc *.bin *.pbp *.cdi *.vcd *.zar *.mds *.nrg *.ccd *.img *.m3u *.chd *.pkg *.z64 *.v64 *.n64 *.smc *.sfc *.smd *.md *.gen *.pce *.nds"), ("All files", "*.*")])
+            title="Select games to add", initialdir=self.settings.get("last_dir") or None,
+            filetypes=[("Supported files", self.dialog_patterns(self.ADD_EXTS + sorted(ARCHIVE_EXTS))),
+                       ("Archives", self.dialog_patterns(sorted(ARCHIVE_EXTS))), ("All files", "*.*" if os.name == "nt" else "*")])
         if files:
             self.settings["last_dir"] = str(Path(files[0]).parent)
             self.add_paths(files)
@@ -12119,10 +12159,19 @@ class App:
         if self.adding:
             self.notify("Files are still being added. Wait for the bar at the bottom to finish, then press Start.")
             return
-        if not CHDMAN:
-            self.notify("chdman was not found, so nothing can be converted. Set it in Settings, Output page.", error=True)
-            return
         todo = [j for j in (only if only is not None else self.jobs) if not j.status.startswith("Done")]
+        if not CHDMAN and todo:                              # only the items that use chdman wait for it; the others go ahead
+            need = [j for j in todo if self.needs_chdman(j)]
+            for j in need:
+                j.status, j.result = "Failed (setup needed)", "this needs chdman, which wasn't found (Settings, Output page; cli: --chdman)"
+                self.refresh_job(j)
+                if len(need) < len(todo):
+                    self.log(f"{j.path.name}: {j.result}", "err")
+            if len(need) == len(todo):
+                self.notify("chdman was not found, so these can't be converted (they make, read or pass through a CHD). "
+                            "Set it in Settings, Output page.", error=True)
+                return
+            todo = [j for j in todo if j not in need]
         if not todo:
             self.status.config(text="Nothing to do - add files first.")
             if not self.jobs:
@@ -12293,6 +12342,27 @@ class App:
             base.mkdir(parents=True, exist_ok=True)
         return base / (stem + ext)
 
+    @staticmethod
+    def direct_extract(job, t):
+        """Whether an extract item (not from a CHD) is written straight from its source, without a temporary CHD on the way."""
+        ext = job.path.suffix.lower()
+        return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
+            (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or \
+            (t in ("nup", "nup_raw") and job.container == "swfolder") or (t in ("xci", "nsp", "split") and job.container in ("swnsp", "swxci")) or \
+            t in ("pkg", "cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check",
+                  "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check",
+                  "nds_check", "nds_trim", "nds_untrim", "god_iso")
+
+    def needs_chdman(self, job):
+        """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
+        t = (job.target or "").partition("_d")[0]
+        if job.kind in ("verify", "recompress") or t in ("chd", "verify", "recompress") or job.path.suffix.lower() == ".chd":
+            return True
+        if job.container == "disc":                          # GameCube, Wii and Wii U discs: this program's own code
+            return False
+        return job.kind == "convert" or not self.direct_extract(job, t)
+
     def space_needs(self, job, o):
         """[(folder, bytes)] this job will occupy at its peak: the finished file plus any temporary files, which are
         always written next to it. The ECM check also unpacks to the Windows temp folder."""
@@ -12312,10 +12382,7 @@ class App:
         elif job.kind == "convert":
             extra = raw if job.container else 0              # PBP / CDI / images are unpacked first
         else:
-            direct = (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
-                     (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
-            if not direct:                                   # through a temporary uncompressed CHD
+            if not self.direct_extract(job, t):              # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
             extra += raw                                     # the temporary copy without the firmware update
@@ -15406,32 +15473,97 @@ class App:
         self.root.clipboard_append(self.diagnostics_text())
         self.status.config(text="Diagnostics copied to the clipboard.")
 
-    def ask_update_choice(self, msg):
-        """Three-way prompt -> 'now' | 'later' | 'skip'."""
+    def ask_update_choice(self, version="", notes="", page="", now_text="Update now"):
+        """Three-way prompt -> 'now' | 'later' | 'skip'. version is the new one; notes the release notes (markdown), shown in a
+        scrollable card; page the release page, linked at the top; now_text the main button's text."""
         if self.silent:
             return getattr(self, "silent_choice", None) or ("now" if getattr(self, "silent_answer", True) else "later")
         result = {"v": "later"}
+        t, dark = self.t, self.v["theme"].get() == "dark"
+        link = t["g2"] if dark else t["accent"]
+        st = ttk.Style()
+        st.configure("UpdTitle.TLabel", font=("Segoe UI Semibold", 15))
+        st.configure("UpdSub.TLabel", foreground=t["muted"], font=("Segoe UI", 10))
+        st.configure("UpdNew.TLabel", foreground=t["accent2"] if dark else t["accent"], font=("Segoe UI Semibold", 10))
+        st.configure("UpdLink.TLabel", foreground=link, font=("Segoe UI", 9))
+        st.configure("UpdFoot.TFrame", background=t["head"])
+        st.configure("UpdSkip.TButton", background=t["head"], foreground=t["muted"], padding=(4, 6), font=("Segoe UI", 9))
+        st.map("UpdSkip.TButton", background=[("active", t["head"])], foreground=[("active", t["fg"])])
+        st.configure("UpdNow.TButton", background=t["accent"], foreground="#ffffff", padding=(18, 6), font=("Segoe UI Semibold", 10))
+        st.map("UpdNow.TButton", background=[("pressed", t["accent2"]), ("active", t["accent2"])])
+        st.configure("UpdLater.TButton", padding=(16, 6), font=("Segoe UI", 10))
         win = tk.Toplevel(self.root)
-        win.title("Game Format Converter update")
-        win.configure(bg=self.t["bg"])
+        win.title(f"{APP_NAME} update")
+        win.configure(bg=t["bg"])
         win.transient(self.root)
-        win.resizable(False, False)
-        ttk.Label(win, text=msg, wraplength=470, justify="left").pack(padx=22, pady=(20, 12))
-        bf = ttk.Frame(win)
-        bf.pack(padx=22, pady=(0, 18), anchor="e")
 
         def pick(v):
             result["v"] = v
             win.destroy()
 
-        ttk.Button(bf, text="Update now", style="Accent.TButton", command=lambda: pick("now")).pack(side="left")
-        ttk.Button(bf, text="Remind me next time", command=lambda: pick("later")).pack(side="left", padx=8)
-        ttk.Button(bf, text="Skip this version", command=lambda: pick("skip")).pack(side="left")
+        # footer first, so it keeps its place when the window is made smaller
+        foot = ttk.Frame(win, style="UpdFoot.TFrame", padding=(24, 14, 24, 14))
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(win, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        foot.columnconfigure(0, weight=1)
+        ttk.Button(foot, text="Skip this version", style="UpdSkip.TButton", cursor="hand2",
+                   command=lambda: pick("skip")).grid(row=0, column=0, sticky="w")
+        ttk.Button(foot, text="Remind me later", style="UpdLater.TButton", command=lambda: pick("later")).grid(row=0, column=1, padx=(0, 8))
+        now = ttk.Button(foot, text=now_text, style="UpdNow.TButton", command=lambda: pick("now"))
+        now.grid(row=0, column=2)
+
+        hd = ttk.Frame(win, padding=(24, 20, 24, 14))
+        hd.pack(side="top", fill="x")
+        hd.columnconfigure(0, weight=1)
+        ttk.Label(hd, text="Update available", style="UpdTitle.TLabel").grid(row=0, column=0, sticky="w")
+        vf = ttk.Frame(hd)
+        vf.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ttk.Label(vf, text=f"Version {APP_VER}  →  " if version else f"Version {APP_VER}", style="UpdSub.TLabel").pack(side="left")
+        if version:
+            ttk.Label(vf, text=version, style="UpdNew.TLabel").pack(side="left")
+        if page:
+            lab = ttk.Label(hd, text="Release page  ↗", style="UpdLink.TLabel", cursor="hand2")
+            lab.grid(row=0, column=1, rowspan=2, sticky="e")
+            lab.bind("<Button-1>", lambda _e: webbrowser.open(page))
+            lab.bind("<Enter>", lambda _e: lab.configure(font=("Segoe UI", 9, "underline")))
+            lab.bind("<Leave>", lambda _e: lab.configure(font=("Segoe UI", 9)))
+
+        lines = release_notes_lines(notes)
+        if lines:
+            card = tk.Frame(win, bg=t["panel"])
+            card.pack(side="top", fill="both", expand=True, padx=24, pady=(0, 20))
+            box = tk.Text(card, width=72, height=min(18, max(5, len(lines) + 2)), wrap="word", relief="flat", bd=0,
+                          highlightthickness=0, padx=20, pady=14, bg=t["panel"], fg=t["fg"], font=("Segoe UI", 10),
+                          cursor="arrow", insertbackground=t["panel"], selectbackground=t["sel"], spacing1=2, spacing2=1, spacing3=2)
+            sb = ttk.Scrollbar(card, command=box.yview)
+            box.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y", padx=(0, 2), pady=2)
+            box.pack(side="left", fill="both", expand=True)
+            box.tag_configure("h1", font=("Segoe UI Semibold", 12), spacing1=14, spacing3=4)
+            box.tag_configure("h2", font=("Segoe UI Semibold", 10), foreground=link, spacing1=10, spacing3=2)
+            box.tag_configure("quote", foreground=t["muted"], font=("Segoe UI", 9), lmargin1=12, lmargin2=12, rmargin=12)
+            box.tag_configure("item", lmargin1=4, lmargin2=22, tabs=(22,))
+            box.tag_configure("bullet", foreground=t["accent2"] if dark else t["accent"])
+            box.tag_configure("first", spacing1=0)
+            for n, (text, kind) in enumerate(lines):
+                tags = ((kind,) if kind else ()) + (() if n else ("first",))
+                if n:
+                    box.insert("end", "\n")
+                if kind == "item":
+                    indent, rest = re.match(r"(\s*)•\s*(.*)", text).groups()
+                    box.insert("end", indent + "•", tags + ("bullet",), "\t" + rest, tags)
+                else:
+                    box.insert("end", text, tags)
+            box.configure(state="disabled")
+
         win.protocol("WM_DELETE_WINDOW", lambda: pick("later"))
+        win.bind("<Escape>", lambda _e: pick("later"))
         win.update_idletasks()
+        win.minsize(min(win.winfo_reqwidth(), 520), min(win.winfo_reqheight(), 360))
         x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
-        y = self.root.winfo_rooty() + 120
+        y = self.root.winfo_rooty() + 80
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        now.focus_set()
         win.grab_set()
         win.wait_window()
         return result["v"]
@@ -15466,29 +15598,17 @@ class App:
     def confirm_app_update(self):
         info = self.app_latest
         new_v = ".".join(str(x) for x in ver_tuple(info["tag"]))
-        notes = info["notes"].split("\n\n")[0][:300]
         if self.running:
             self.notify("Wait for the current jobs to finish, then click the update badge again.")
             return
-        mode = "exe" if FROZEN else "page"
         if FROZEN:
-            msg = (f"Game Format Converter {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
-                   "checks its SHA-256, test-runs it, and restarts into the new version. "
-                   "Your settings and chdman stay as they are.")
+            mode = "exe"
         elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
             mode = "source"
-            msg = (f"Game Format Converter {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
-                   "checks its SHA-256, test-runs the new version, then replaces the program files in this folder and restarts. "
-                   f"The old files are kept in a '{SOURCE_BACKUP}' folder. Your settings, keys and chdman are not touched.")
-        else:
-            why = ("This release has no download for this kind of install." if can_self_update_source() and not info.get("url")
-                   else "This copy's folder can't be written to." if can_self_update_source() and not os.access(HERE, os.W_OK)
-                   else "You're running the script version, so it can't replace itself.")
-            msg = (f"Game Format Converter {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"{why} 'Update now' opens the download page.")
-        choice = self.ask_update_choice(msg)
+        else:                                   # can't replace itself: the main button opens the release page
+            mode = "page"
+        choice = self.ask_update_choice(new_v, info.get("notes", ""), info.get("page", ""),
+                                        "Update now" if mode != "page" else "Open download page")
         if choice == "skip":
             self.v["skip_version"].set(info["tag"])
             self.log(f"Skipping {new_v} at startup. The update badge and Settings, About page still offer it.", "info")

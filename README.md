@@ -269,5 +269,6 @@ Everything below was run on Windows 11 with chdman 0.289 unless it says otherwis
 - The optional base PBP files for real-PSP use are downloaded on request from [iPoPS](https://github.com/julianxhokaxhiu/iPoPS) (MIT); they are not part of this project.
 - Built with help from Claude (Anthropic); designed and tested by Mr-Shizzy.
 - Unofficial: this project is not affiliated with Sony, Microsoft, Nintendo, Sega or any emulator named above. It includes no games, BIOS files, firmware, keys or other copyrighted game content. Use it only with games you own.
+- [Xarishark](https://github.com/Xarishark): the uncompressed NUP choice, and fixes and the update window brought over from their fork (GPL-3.0).
 
 Game Format Converter is free software under the [GNU General Public License, version 3 or (at your option) any later version](LICENSE). The Windows release also bundles chdman, Python, Tcl/Tk and zstandard, whose licenses are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
